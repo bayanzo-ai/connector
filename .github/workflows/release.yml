@@ -1,0 +1,199 @@
+name: Release
+
+# Push a tag like v0.3.0 (matching packages/connector/package.json) to release.
+# Everything is built here, tested end to end, then published with signed build provenance (Sigstore):
+#   - single executables + SHA256SUMS on the GitHub release
+#   - ghcr.io/<owner>/connector for linux/amd64 and linux/arm64
+#   - @bayanzo/connector on npm
+# Nothing is published unless every build passed its tests.
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: ghcr.io/${{ github.repository_owner }}/connector
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      prerelease: ${{ steps.version.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - id: version
+        name: Tag must match the package version
+        run: |
+          version=$(node -p "require('./packages/connector/package.json').version")
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::tag $GITHUB_REF_NAME doesn't match package version $version"; exit 1
+          fi
+          if grep -q "<LICENSOR LEGAL NAME>" LICENSE.md; then echo "::error::LICENSE.md still has the licensor placeholder"; exit 1; fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          case "$version" in *-*) echo "prerelease=true" >> "$GITHUB_OUTPUT";; *) echo "prerelease=false" >> "$GITHUB_OUTPUT";; esac
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm typecheck
+      - run: pnpm test
+      - run: pnpm build
+      - run: pnpm --filter @bayanzo/connector exec vitest run test/e2e.test.ts
+        env:
+          CONNECTOR_UNDER_TEST: bundle
+      - run: pnpm --filter @bayanzo/connector smoke:pack
+
+  binaries:
+    needs: verify
+    strategy:
+      matrix:
+        include:
+          - { runner: ubuntu-24.04, name: linux-x64 }
+          - { runner: ubuntu-24.04-arm, name: linux-arm64 }
+          - { runner: macos-14, name: darwin-arm64 }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+      - run: pnpm --filter @bayanzo/connector build:sea
+      - name: End-to-end test of the executable
+        run: pnpm --filter @bayanzo/connector exec vitest run test/e2e.test.ts
+        env:
+          CONNECTOR_UNDER_TEST: dist-sea/bayanzo-connector-${{ matrix.name }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bin-${{ matrix.name }}
+          path: packages/connector/dist-sea/bayanzo-connector-${{ matrix.name }}
+          if-no-files-found: error
+
+  image:
+    needs: verify
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - name: Build the image for testing
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          tags: bayanzo-connector:test
+      - name: End-to-end test of the image
+        run: pnpm --filter @bayanzo/connector exec vitest run test/e2e.test.ts
+        env:
+          CONNECTOR_UNDER_TEST: docker:bayanzo-connector:test
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}},enable=${{ needs.verify.outputs.prerelease == 'false' }}
+            type=raw,value=latest,enable=${{ needs.verify.outputs.prerelease == 'false' }}
+      - id: push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          sbom: true
+          provenance: mode=max
+      - uses: actions/attest-build-provenance@v2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
+
+  github-release:
+    needs: [verify, binaries, image]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: bin-*
+          merge-multiple: true
+          path: out
+      - name: Checksums
+        working-directory: out
+        run: |
+          chmod +x bayanzo-connector-*
+          sha256sum bayanzo-connector-* > SHA256SUMS
+          cat SHA256SUMS
+      - uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            out/bayanzo-connector-*
+            out/SHA256SUMS
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          flags=""
+          if [ "${{ needs.verify.outputs.prerelease }}" = "true" ]; then flags="--prerelease"; fi
+          gh release create "$GITHUB_REF_NAME" out/* --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes $flags
+
+  npm:
+    # Last, so the npm version never exists without its image and executables.
+    needs: [verify, github-release]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+          registry-url: https://registry.npmjs.org
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+      - name: Pack (applies publishConfig, bundles internal packages)
+        working-directory: packages/connector
+        run: pnpm pack --pack-destination ../../out
+      # npm trusted publishing (OIDC): configure github.com/<owner>/connector + release.yml as a trusted publisher
+      # for @bayanzo/connector on npmjs.com. Until then, add an NPM_TOKEN secret; it is used only if set.
+      - name: Publish with provenance
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          tag=latest
+          if [ "${{ needs.verify.outputs.prerelease }}" = "true" ]; then tag=next; fi
+          npm publish out/*.tgz --access public --provenance --tag "$tag"

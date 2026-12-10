@@ -1,0 +1,31 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm typecheck
+      # Pipeline tests plus the end-to-end test on the TypeScript sources.
+      - run: pnpm test
+      - run: pnpm build
+      - name: End-to-end test of the standalone bundle
+        run: pnpm --filter @bayanzo/connector exec vitest run test/e2e.test.ts
+        env:
+          CONNECTOR_UNDER_TEST: bundle
+      - name: npm package smoke test
+        run: pnpm --filter @bayanzo/connector smoke:pack

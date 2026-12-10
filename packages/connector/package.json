@@ -1,0 +1,70 @@
+{
+  "name": "@bayanzo/connector",
+  "version": "0.2.0",
+  "description": "Runs Bayanzo queries inside your own network, on your own read-only database connection. Dials out to Bayanzo; needs no inbound access.",
+  "license": "FSL-1.1-ALv2",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/bayanzo-ai/connector.git"
+  },
+  "homepage": "https://github.com/bayanzo-ai/connector#readme",
+  "keywords": [
+    "bayanzo",
+    "mongodb",
+    "connector",
+    "read-only"
+  ],
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE.md"
+  ],
+  "publishConfig": {
+    "exports": {
+      ".": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      }
+    },
+    "bin": {
+      "bayanzo-connector": "./dist/cli.js"
+    },
+    "access": "public",
+    "provenance": true
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "start": "tsx --env-file-if-exists=.env src/cli.ts",
+    "build": "tsdown",
+    "build:sea": "node scripts/build-sea.mjs",
+    "test": "vitest run",
+    "smoke:pack": "node scripts/smoke-pack.mjs",
+    "typecheck": "tsc -p tsconfig.json"
+  },
+  "dependencies": {
+    "zod": "^4.6.5"
+  },
+  "peerDependencies": {
+    "mongodb": "^7.7.0"
+  },
+  "devDependencies": {
+    "@bayanzo/core": "workspace:*",
+    "@bayanzo/shared": "workspace:*",
+    "@types/node": "^24.0.0",
+    "@types/ws": "^8.18.1",
+    "mongodb": "^7.7.0",
+    "mongodb-memory-server": "^11.3.0",
+    "postject": "1.0.0-alpha.6",
+    "tsdown": "^0.23.9",
+    "tsx": "^4.23.15",
+    "typescript": "^7.0.2",
+    "vitest": "^5.0.3",
+    "ws": "^8.21.0"
+  }
+}
